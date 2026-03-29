@@ -176,3 +176,208 @@ Hosts: 62
 
 <img width="2027" height="1147" alt="image" src="https://github.com/user-attachments/assets/7ebb2c52-f409-44c5-a64e-65644357aa3e" />
 
+
+В данный Vagrantfile мы добавили 4 новых сервера, также к старым серверам добавили 2 интерфейса для соединения сетей офисов.
+
+Дополнительно в коде вы видите сетевые устройства из подсети 192.168.50.0/24 — они не обязательны и потребуются, если вы планируете настраивать хосты с помощью Ansible.
+
+
+После того, как все 7 серверов у нас развернуты, нам нужно настроить маршрутизацию и NAT таким образом, чтобы доступ в Интернет со всех хостов был через inetRouter и каждый сервер должен быть доступен с любого из 7 хостов. 
+
+
+# Настройка NAT
+
+Для того, чтобы на всех серверах работал интернет, на сервере inetRouter должен быть настроен NAT. В нашем Vagrantfile он настраивался с помощью команды: 
+```
+iptables -t nat -A POSTROUTING ! -d 192.168.0.0/16 -o eth0 -j MASQUERADE
+```
+При настройке NAT таким образом, правило удаляется после перезагрузки сервера. Для того, чтобы правила применялись после перезагрузки, в Ubuntu 22.04 нужно выполнить следующие действия:
+1)Подключиться по SSH к хосту: vagrant ssh inetRouter
+2)Проверить, что отключен другой файервол: 
+```
+systemctl status ufw
+
+```
+
+<img width="1010" height="118" alt="image" src="https://github.com/user-attachments/assets/23eada7d-dffa-4331-96a2-b966e4eaae4a" />
+
+Если служба будет запущена, то нужно её отключить и удалить из автозагрузки:
+```
+systemctl stop ufw
+systemctl disable ufw
+```
+
+Создаём файл /etc/iptables_rules.ipv4:
+
+
+<img width="757" height="508" alt="image" src="https://github.com/user-attachments/assets/db7612a0-e454-4363-961a-be3e181e7e5d" />
+
+
+Создаём файл, в который добавим скрипт автоматического восстановления правил при перезапуске системы:
+
+<img width="653" height="152" alt="image" src="https://github.com/user-attachments/assets/9711b716-4764-4bee-86dd-55ceaa511f7e" />
+
+Добавляем права на выполнение файла /etc/network/if-pre-up.d/iptables
+```
+sudo chmod +x /etc/network/if-pre-up.d/iptables
+```
+После перезагрузки сервера проверяем правила iptables: 
+```
+iptables-save
+```
+<img width="725" height="371" alt="image" src="https://github.com/user-attachments/assets/8bbe55f8-a194-49cd-9f17-7a1d7435617a" />
+
+# Маршрутизация транзитных пакетов (IP forward)
+
+Важным этапом настройки сетевой лаборатории, является маршрутизация транзитных пакетов. Если объяснить простыми словами — это возможность сервера Linux пропускать трафик через себя к другому серверу. По умолчанию эта функция отключена в Linux. Включить её можно командой: 
+```
+echo "net.ipv4.conf.all.forwarding = 1" >> /etc/sysctl.conf
+sysctl -p
+```
+<img width="886" height="112" alt="image" src="https://github.com/user-attachments/assets/3a789e94-8a48-41f9-a57d-7bddd439df77" />
+
+Посмотреть статус форвардинга можно командой: 
+```
+sysctl net.ipv4.ip_forward
+```
+Если параметр равен 1, то маршрутизация транзитных пакетов включена, если 0 — отключена. 
+
+<img width="484" height="67" alt="image" src="https://github.com/user-attachments/assets/bcbf1441-5131-484b-9a18-e483310dc480" />
+
+В нашей схеме необходимо включить данную маршрутизацию на всех роутерах.
+
+
+<img width="774" height="151" alt="image" src="https://github.com/user-attachments/assets/867ac8a3-7c16-4307-87fe-efe2544e76a3" />
+
+
+<img width="754" height="145" alt="image" src="https://github.com/user-attachments/assets/40519ee6-e568-41f0-a7f1-b16f5948033c" />
+
+
+<img width="821" height="158" alt="image" src="https://github.com/user-attachments/assets/8a1e45c4-20df-40f1-b04a-6241ff59dada" />
+
+
+# Отключение маршрута по умолчанию на интерфейсе eth0
+
+При разворачивании нашего стенда Vagrant создает в каждом сервере свой интерфейс, через который у сервера появляется доступ в интернет. Отключить данный порт нельзя, так как через него Vagrant подключается к серверам. Обычно маршрут по умолчанию прописан как раз на этот интерфейс, данный маршрут нужно отключить:
+
+
+Для отключения маршрута по умолчанию в файле /etc/netplan/00-installer-config.yaml добавляем отключение маршрутов, полученных через DHCP:
+
+```
+cat > /etc/netplan/00-installer-config.yaml << 'EOF'
+# This is the network config written by 'subiquity'
+network:
+  ethernets:
+    eth0:
+      dhcp4: true
+      dhcp4-overrides:
+          use-routes: false
+      dhcp6: false
+  version: 2
+EOF
+```
+
+```
+netplan try
+```
+
+Отключение дефолтного маршрута требуется настроить на всех хостах кроме inetRouter
+
+<img width="761" height="140" alt="image" src="https://github.com/user-attachments/assets/7237de61-3d92-4cbf-bf92-f61a7c346f35" />
+
+# Настройка статических маршрутов
+
+Для настройки статических маршрутов используется команда ip route. 
+
+Давайте рассмотрим пример настройки статического маршрута на сервере office1Server.
+Исходя из схемы мы видим, что трафик с данного сервера будет идти через office1Router. 
+Office1Server и office1Router у нас соединены через сеть managers (192.168.2.128/26).
+
+В статическом маршруте нужно указывать адрес следующего хоста.
+Таким образом мы должны указать на сервере office1Server маршрут, в котором доступ к любым IP-адресам у нас будет происходить через адрес 192.168.2.129, который расположен на сетевом интерфейсе office1Router.
+
+Команда будет выглядеть так: 
+```
+ip route add 0.0.0.0/0 via 192.168.2.129 
+```
+
+<img width="770" height="410" alt="image" src="https://github.com/user-attachments/assets/deb37373-8adc-4ee3-8104-507794bd6b6d" />
+
+Удалить маршрут: 
+```
+ip route del 0.0.0.0/0 via 192.168.2.129 
+```
+
+# Важно помнить, что маршруты, настроенные через команду ip route удаляются после перезагрузки или перезапуске сетевой службы. 
+
+Для того, чтобы маршруты сохранялись после перезагрузки нужно их указывать непосредственно в файле конфигурации сетевых интерфейсов:
+
+В современных версиях Ubuntu, для указания маршрута нужно поправить netplan-конфиг. Конфиги netplan хранятся в виде YAML-файлов и обычно лежат в каталоге /etc/netplan
+
+<img width="597" height="69" alt="image" src="https://github.com/user-attachments/assets/745f1a3b-9a80-4a2f-9fc8-b9c2b020cb94" />
+
+
+В нашем стенде такой файл - /etc/netplan/50-vagrant.yaml 
+
+Для добавления маршрута, после раздела addresses нужно добавить блок:
+routes:
+      - to: <сеть назначения>/<маска>
+   via: <Next hop address>
+
+<img width="391" height="409" alt="image" src="https://github.com/user-attachments/assets/96d700c7-6c6e-457c-8239-f03b1f8c0c17" />
+
+В YAML-файле очень важно следить за правильными отступами, ошибка в один пробел не даст сохранить изменения.
+
+Применение изменений:
+```
+netplan try
+```
+
+
+При настройке интерфейсов и маршрутов в любой из ОС можно оставлять комментарии в файле. Перед комментарием должен стоять знак «#»
+
+Настройте самостоятельно все маршруты на серверах. Важно помнить, что помимо маршрутов по умолчанию, вам нужно будет использовать обратные маршруты.
+
+Давайте разберем пример такого маршрута: допустим мы хотим отправить команду ping с сервера office1Server (192.168.2.130) до сервера centralRouter (192.168.0.1) 
+Наш трафик пойдёт следующим образом: office1Server — office1Router — centralRouter — office1Router — office1Server
+
+
+Указываю обратные маршруты на центральном роутере к сетям о которых он не знает, это будут сети за 
+
+office1Router
+office2Router
+```
+centralRouter:~#
+ip route add 0.0.0.0/0 via 192.168.255.1   маршрут по умолчанию через inetRouter
+ip route add 192.168.2.0/24 via 192.168.255.10  за ним наши сети : делаем маску больше для уменьшения нагрузки и кода
+192.168.2.0/26
+192.168.2.64/28
+192.168.2.192/26
+192.168.2.128/26
+
+ip route add 192.168.1.0/24 via 192.168.255.6 эти сети за office2Router
+```
+inetRouter:~# указываем обратный маршрут на всю подсеть
+```
+ip route add 192.168.0.0/16 via 192.168.255.2
+```
+
+на office1Router указываем подсеть за office2Router 
+```
+ip route add 0.0.0.0/0 via 192.168.255.9
+ip route add 192.168.1.0/24 via 192.168.255.9
+ip route add 192.168.0.0/25 via 192.168.255.9
+```
+на office2Router указываем подсеть за office1Router 
+```
+ip route add 0.0.0.0/0 via 192.168.255.5
+ip route add 192.168.2.0/24 via 192.168.255.5
+ip route add 192.168.0.0/25 via 192.168.255.5
+```
+Проверяем доступ между серверами , нам достаточно с одного центрального пустить пинг на остальные два
+
+<img width="907" height="652" alt="image" src="https://github.com/user-attachments/assets/7a4351ab-c3c0-4b97-997d-0e8c6740ca50" />
+
+<img width="717" height="104" alt="image" src="https://github.com/user-attachments/assets/8a7f1a3f-621d-4f46-9adf-57d2d9bd3f77" />
+
+# Практическая часть закончена
